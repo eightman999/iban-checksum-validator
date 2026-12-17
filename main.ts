@@ -1,96 +1,82 @@
-// IBAN checksum validator (ISO 13616).
+// Bulk IBAN validator implementing the ISO 13616 mod-97 checksum.
 //
-// For every `<id>.in` file found in the input directory, each line is checked
-// as a candidate IBAN and a corresponding line `<CC> VALID|INVALID` is written
-// to `<id>.out` in the output directory. Lines lacking two leading ASCII
+// Scans the input directory for `<id>.in` files, classifies each line as a
+// candidate IBAN, and emits one `<CC> VALID|INVALID` line per input line into
+// `<id>.out` in the output directory. Candidates without two leading ASCII
 // letters are reported as `XX INVALID`.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || "/input";
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-const SPACE = 32;
-const DIGIT_0 = 48;
-const DIGIT_9 = 57;
-const UPPER_A = 65;
-const UPPER_Z = 90;
-const LOWER_A = 97;
-const LOWER_Z = 122;
-const MIN_LEN = 15;
-const MAX_LEN = 34;
-const MODULUS = 97;
-const HEAD_LEN = 4; // two-letter country code + two check digits
-
-const isDigit = (c: number): boolean => c >= DIGIT_0 && c <= DIGIT_9;
-const isLetter = (c: number): boolean => c >= UPPER_A && c <= UPPER_Z;
-
-// Strip spaces and fold ASCII lower-case letters to upper-case in a single
-// pass, returning the raw character codes of what remains.
-function toCodes(line: string): number[] {
-  const codes: number[] = [];
+// Removes ASCII spaces and folds a-z to A-Z. Anything else (tabs, control
+// characters, non-ASCII code units) is preserved as-is.
+function normalize(line: string): string {
+  let out = "";
   for (let i = 0; i < line.length; i++) {
     let c = line.charCodeAt(i);
-    if (c === SPACE) continue;
-    if (c >= LOWER_A && c <= LOWER_Z) c -= 32;
-    codes.push(c);
+    if (c === 0x20) continue;
+    if (c >= 0x61 && c <= 0x7a) c -= 0x20;
+    out += String.fromCharCode(c);
   }
-  return codes;
+  return out;
 }
 
-// ISO 13616: move the four leading characters to the end, expand letters to
-// their two-digit values (A=10 ... Z=35), and accumulate digit by digit.
-function passesMod97(codes: number[]): boolean {
-  const n = codes.length;
-  let remainder = 0;
+const isDigitCode = (c: number) => c >= 0x30 && c <= 0x39;
+const isUpperCode = (c: number) => c >= 0x41 && c <= 0x5a;
+
+// ISO 13616: rotate the first four characters to the end, expand letters to
+// two digits (A=10 ... Z=35), and reduce digit by digit modulo 97. A valid
+// IBAN yields remainder 1. Callers must have already established that every
+// character is a digit or an upper-case letter.
+function mod97(s: string): number {
+  const n = s.length;
+  let rem = 0;
   for (let k = 0; k < n; k++) {
-    const c = codes[(k + HEAD_LEN) % n];
-    if (isDigit(c)) {
-      remainder = (remainder * 10 + (c - DIGIT_0)) % MODULUS;
+    const c = s.charCodeAt((k + 4) % n);
+    if (isDigitCode(c)) {
+      rem = (rem * 10 + (c - 0x30)) % 97;
     } else {
       const v = c - 55;
-      remainder = (remainder * 10 + ((v / 10) | 0)) % MODULUS;
-      remainder = (remainder * 10 + (v % 10)) % MODULUS;
+      rem = (rem * 10 + ((v / 10) | 0)) % 97;
+      rem = (rem * 10 + (v % 10)) % 97;
     }
   }
-  return remainder === 1;
+  return rem;
 }
 
-// Returns the country code to report (or "XX") and whether the candidate is
-// a valid IBAN.
-function validate(codes: number[]): { cc: string; ok: boolean } {
-  const n = codes.length;
-  if (n < 2 || !isLetter(codes[0]) || !isLetter(codes[1])) {
-    return { cc: "XX", ok: false };
+// Produces the output line for one candidate, e.g. "DE VALID".
+function classify(line: string): string {
+  const s = normalize(line);
+  const n = s.length;
+  if (n < 2 || !isUpperCode(s.charCodeAt(0)) || !isUpperCode(s.charCodeAt(1))) {
+    return "XX INVALID";
   }
-  const cc = String.fromCharCode(codes[0], codes[1]);
+  const cc = s[0] + s[1];
   if (
-    n < MIN_LEN ||
-    n > MAX_LEN ||
-    !isDigit(codes[2]) ||
-    !isDigit(codes[3])
+    n < 15 ||
+    n > 34 ||
+    !isDigitCode(s.charCodeAt(2)) ||
+    !isDigitCode(s.charCodeAt(3))
   ) {
-    return { cc, ok: false };
+    return `${cc} INVALID`;
   }
-  for (let i = HEAD_LEN; i < n; i++) {
-    const c = codes[i];
-    if (!isDigit(c) && !isLetter(c)) return { cc, ok: false };
+  for (let i = 4; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (!isDigitCode(c) && !isUpperCode(c)) return `${cc} INVALID`;
   }
-  return { cc, ok: passesMod97(codes) };
+  return `${cc} ${mod97(s) === 1 ? "VALID" : "INVALID"}`;
 }
 
-mkdirSync(OUTPUT_DIR, { recursive: true });
+mkdirSync(outputDir, { recursive: true });
 
-for (const name of readdirSync(INPUT_DIR)) {
-  if (!name.endsWith(".in")) continue;
-  const lines = readFileSync(join(INPUT_DIR, name), "utf8").split("\n");
-  if (lines.length && lines[lines.length - 1] === "") lines.pop();
-  const results = lines.map((line) => {
-    const { cc, ok } = validate(toCodes(line));
-    return `${cc} ${ok ? "VALID" : "INVALID"}`;
-  });
+for (const entry of readdirSync(inputDir)) {
+  if (!entry.endsWith(".in")) continue;
+  const lines = readFileSync(join(inputDir, entry), "utf8").split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
   writeFileSync(
-    join(OUTPUT_DIR, name.slice(0, -3) + ".out"),
-    results.join("\n") + "\n",
+    join(outputDir, entry.slice(0, -3) + ".out"),
+    lines.map(classify).join("\n") + "\n",
   );
 }
