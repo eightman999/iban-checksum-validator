@@ -2,6 +2,7 @@
 //   1. In one pass, strip spaces and upper-case letters into a char-code buffer.
 //   2. Check the length (15-34) and character pattern (letters/digits).
 //   3. Compute the mod-97 remainder digit by digit over the rearranged string.
+// A literal XX country code is validated like any other; only lines without two leading ASCII letters report XX.
 import * as fs from "node:fs";
 import * as path from "node:path";
 const IN = process.env.MAKEFUN_INPUT_DIR || "/input";
